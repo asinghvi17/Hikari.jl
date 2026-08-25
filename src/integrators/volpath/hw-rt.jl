@@ -47,16 +47,26 @@ end
         h = height
         row = Int32(((idx - Int32(1)) % h) + Int32(1))
         col = Int32(((idx - Int32(1)) ÷ h) + Int32(1))
-        px = Float32(col) + crop_p_min[1] - 1f0
-        py = Float32(row) + crop_p_min[2] - 1f0
+        # `vp_generate_camera_rays_kernel!` builds this pixel's film position as
+        # `(x - 0.5, height - y + 0.5)` and `vp_finalize_film_kernel!` stores it
+        # at `framebuffer[y, x]`.  Matching that exactly is what keeps the aux
+        # buffers on the same pixel as the framebuffer they describe: without
+        # the row flip they are mirrored, and the half-pixel constants differ.
+        px = Float32(col) + crop_p_min[1] - 2f0
+        py = Float32(h - row) + crop_p_min[2] - 1f0
         pixel = Point2f(px + 0.5f0, py + 0.5f0)
         cs = CameraSample(pixel, Point2f(0.5f0, 0.5f0), 0f0)
         ray, w = generate_ray(camera, cs)
         if w > 0f0
-            hit, _prim, t, _bary, _icx = Raycore.closest_hit(accel, ray)
+            hit, prim, t, bary, _icx = Raycore.closest_hit(accel, ray)
             if hit
                 depth[idx] = t
-                normal[idx] = Vec3f(0f0, 0f0, 1f0)
+                # The primitive and the barycentric are already in hand; the
+                # shading normal is what the denoiser's `weight_normal` needs.
+                # A constant here made `max(0, dot(n_p, n_q))^sigma` identically
+                # 1, so the normal guide contributed nothing.
+                ng = vp_compute_geometric_normal(prim)
+                normal[idx] = vp_compute_shading_normal(prim, bary, ng)
                 albedo[idx] = RGB{Float32}(0.8f0, 0.8f0, 0.8f0)
             else
                 depth[idx] = miss_depth

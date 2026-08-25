@@ -219,8 +219,10 @@ end
     row = ((idx - 1) % h) + 1
     col = ((idx - 1) ÷ h) + 1
 
-    px = Float32(col) + crop_bounds.p_min[1] - 1f0
-    py = Float32(row) + crop_bounds.p_min[2] - 1f0
+    # Same film mapping as `hw_fill_aux_kernel!`, and for the same reason: the
+    # camera kernel puts pixel (x, y) at film `(x - 0.5, height - y + 0.5)`.
+    px = Float32(col) + crop_bounds.p_min[1] - 2f0
+    py = Float32(h - row) + crop_bounds.p_min[2] - 1f0
     pixel = Point2f(px + 0.5f0, py + 0.5f0)
 
     camera_sample = CameraSample(pixel, Point2f(0.5f0), 0f0)
