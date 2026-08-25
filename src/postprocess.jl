@@ -117,13 +117,12 @@ end
         if mask_escaped
             row = Int32(((i - 1) % depth_h) + 1)
             col = Int32(((i - 1) ÷ depth_h) + 1)
-            d_row = depth_h - row + Int32(1)  # Y-flip
 
             escaped = Int32(0)
             total = Int32(0)
             for dr in Int32(-1):Int32(1)
                 for dc in Int32(-1):Int32(1)
-                    nr = d_row + dr
+                    nr = row + dr
                     nc = col + dc
                     inside = (nr >= Int32(1)) & (nr <= depth_h) & (nc >= Int32(1)) & (nc <= depth_w)
                     if inside
