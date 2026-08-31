@@ -425,7 +425,8 @@ The clear and the reset share a pass because they touch disjoint memory, so
 nothing orders them against each other — the fact the `concurrent_dispatch_group`
 around them was there to assert.
 """
-function setup_graph(dev, state::VolPathState, refs, cur::WorkQueue)
+function setup_graph(dev, state::VolPathState, refs, cur::WorkQueue,
+                     real_height::Int32)
     g = Mantle.Graph(dev)
     Mantle.compute!(g, "clear") do p
         Mantle.use(p, state.pixel_L; write = true)
@@ -441,7 +442,7 @@ function setup_graph(dev, state::VolPathState, refs, cur::WorkQueue)
         Mantle.use(p, state.filter_weight_per_pixel; write = true)
         Mantle.dispatch!(p, vp_generate_camera_rays_kernel!,
                          (cur, state.wavelengths_per_pixel, state.pdf_per_pixel,
-                          state.filter_weight_per_pixel, state.height,
+                          state.filter_weight_per_pixel, state.height, real_height,
                           refs.camera, refs.camera_needs_time, refs.camera_needs_lens,
                           refs.sample_idx, refs.initial_medium,
                           refs.filter_params, refs.filter_sampler, state.sobol_rng),
@@ -451,7 +452,7 @@ function setup_graph(dev, state::VolPathState, refs, cur::WorkQueue)
 end
 
 """This sample's spectral radiance, weighted into the RGB accumulators."""
-function accumulate_graph(dev, state::VolPathState, refs)
+function accumulate_graph(dev, state::VolPathState, refs, real_n_pixels::Int32)
     n_pixels = Int(state.width) * Int(state.height)
     g = Mantle.Graph(dev)
     Mantle.compute!(g, "accumulate") do p
@@ -466,7 +467,7 @@ function accumulate_graph(dev, state::VolPathState, refs)
                           state.wavelengths_per_pixel, state.pdf_per_pixel,
                           state.filter_weight_per_pixel,
                           state.cie_table.cie_x, state.cie_table.cie_y,
-                          state.cie_table.cie_z, Int32(n_pixels),
+                          state.cie_table.cie_z, Int32(n_pixels), real_n_pixels,
                           refs.max_component_value, state.output_matrix,
                           state.imaging_ratio),
                          n_pixels)
@@ -476,7 +477,11 @@ end
 
 """The divide that turns the accumulators into the picture."""
 function finalize_graph(dev, state::VolPathState, framebuffer)
-    n_pixels = Int(state.width) * Int(state.height)
+    # The framebuffer's dims, not the state's: with sample batching the state
+    # is a virtual image `sample_batch` times taller, and the accumulate fold
+    # lands every sample in the first film-sized block of the accumulators.
+    real_h, real_w = size(framebuffer)
+    n_pixels = Int(real_w) * Int(real_h)
     g = Mantle.Graph(dev)
     Mantle.compute!(g, "finalize") do p
         Mantle.use(p, state.pixel_rgb; read = true)
@@ -484,7 +489,7 @@ function finalize_graph(dev, state::VolPathState, framebuffer)
         Mantle.use(p, framebuffer; write = true)
         Mantle.dispatch!(p, vp_finalize_film_kernel!,
                          (framebuffer, state.pixel_rgb, state.pixel_weight_sum,
-                          state.width, state.height),
+                          Int32(real_w), Int32(real_h)),
                          n_pixels)
     end
     return g
@@ -560,11 +565,13 @@ function build_plans(backend, state::VolPathState, framebuffer, refs, max_depth:
     plan(n) = n == 0 ? nothing :
         Mantle.Plan(rounds_graph(dev, state, refs, n;
                                  chit_owns_surface, has_media, has_lights))
+    real_h, real_w = size(framebuffer)
     plans = VPPlans(key, refs,
-                    Mantle.Plan(setup_graph(dev, state, refs, a)),
+                    Mantle.Plan(setup_graph(dev, state, refs, a, Int32(real_h))),
                     plan(nchunk), nchunk,
                     plan(ntail), ntail,
-                    Mantle.Plan(accumulate_graph(dev, state, refs)),
+                    Mantle.Plan(accumulate_graph(dev, state, refs,
+                                                 Int32(Int(real_w) * Int(real_h)))),
                     Mantle.Plan(finalize_graph(dev, state, framebuffer)))
     return plans
 end

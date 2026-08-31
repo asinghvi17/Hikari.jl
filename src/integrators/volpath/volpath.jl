@@ -72,6 +72,13 @@ mutable struct VolPath <: Integrator
     # (cull_mask & instance_mask) != 0 are visible to rays from this integrator.
     # Default 0xFF matches all instances (identical to old hard-coded behavior).
     cull_mask::UInt32
+
+    # Samples merged into one wavefront pass. `render!` sizes the state as a
+    # virtual image `sample_batch` times taller and generates that many
+    # samples' camera rays into one queue, so a frame runs
+    # `spp / sample_batch` passes instead of `spp` — fewer, larger RT
+    # launches. Costs `sample_batch`x the queue memory.
+    sample_batch::Int32
 end
 
 """
@@ -115,7 +122,8 @@ function VolPath(;
     accumulation_eltype::DataType = Float32,
     hw_accel::Bool = false,
     sensor::PixelSensor = PixelSensor(),
-    cull_mask::UInt32 = UInt32(0xFF)
+    cull_mask::UInt32 = UInt32(0xFF),
+    sample_batch::Int = 1
 )
     @assert accumulation_eltype in (Float32, Float64) "accumulation_eltype must be Float32 or Float64"
     # Build filter sampler data for importance sampling (nothing for Box/Triangle)
@@ -136,6 +144,7 @@ function VolPath(;
         nothing,           # initial_medium_key
         nothing,           # filter_sampler_gpu
         cull_mask,
+        Int32(sample_batch),
     )
     # No GC finalizer — the VolPathState is shared with scene_state.integrator_state,
     # so proactive free! from a finalizer would free arrays still in use by the render loop.
@@ -212,7 +221,8 @@ Following pbrt-v4's GetCameraSample: samples the filter, computes offset and wei
     wavelengths_per_pixel,
     pdf_per_pixel,
     filter_weight_per_pixel,
-    @Const(height::Int32),
+    @Const(height::Int32),        # virtual height: real height x sample_batch
+    @Const(real_height::Int32),   # the film's height
     @Const(camera),
     @Const(camera_needs_time::Bool),  # camera.shutter_open != shutter_close
     @Const(camera_needs_lens::Bool),  # camera.lens_radius > 0
@@ -229,6 +239,12 @@ Following pbrt-v4's GetCameraSample: samples the filter, computes offset and wei
         pixel_idx = idx - Int32(1)
         x = u_int32(mod(pixel_idx, rng.width)) + Int32(1)
         y = u_int32(div(pixel_idx, rng.width)) + Int32(1)
+        # Sample batching: the state is a virtual image `sample_batch` times
+        # taller, so `y` here can run past the film. The RAY comes from the
+        # real pixel (fold below); the SOBOL coordinates keep the virtual
+        # (x, y) — each virtual row block is a distinct, decorrelated Sobol
+        # pixel, which is what makes the merged samples independent.
+        y_real = mod(y - Int32(1), real_height) + Int32(1)
 
         # ZSobol sampling: deterministic low-discrepancy samples based on (pixel, sample_index)
         # Matches PBRT-v4's ZSobolSampler for better convergence.  Skip the
@@ -268,7 +284,7 @@ Following pbrt-v4's GetCameraSample: samples the filter, computes offset and wei
         # x,y are 1-based; convert to 0-based pixel center: (x-1)+0.5 = x-0.5
         p_film = Point2f(
             Float32(x) - 0.5f0 + fs.p[1],
-            Float32(height) - Float32(y) + 0.5f0 + fs.p[2]
+            Float32(real_height) - Float32(y_real) + 0.5f0 + fs.p[2]
         )
 
         camera_sample = CameraSample(p_film, Point2f(pixel_sample.lens_u, pixel_sample.lens_v), pixel_sample.time)
@@ -342,7 +358,8 @@ pbrt-v4's PixelSensor::ToSensorRGB. White balance is handled via the output_matr
     @Const(pdf_per_pixel),
     @Const(filter_weight_per_pixel),
     @Const(cie_x), @Const(cie_y), @Const(cie_z),
-    @Const(n_pixels::Int32),
+    @Const(n_pixels::Int32),       # virtual: real n_pixels x sample_batch
+    @Const(n_pixels_real::Int32),  # the film's pixel count
     @Const(max_component_value::Float32),
     @Const(output_matrix::Mat3f),
     @Const(imaging_ratio::Float32),
@@ -379,13 +396,17 @@ pbrt-v4's PixelSensor::ToSensorRGB. White balance is handled via the output_matr
         weight = filter_weight_per_pixel[pixel_idx]
 
         # Accumulate weighted RGB (pbrt-v4: pixel.rgbSum[c] += weight * rgb[c])
-        rgb_base = (pixel_idx - Int32(1)) * Int32(3)
+        # Batched samples fold to the real pixel here; the atomics were
+        # already load-bearing for cross-dispatch accumulation, so the S
+        # virtual rows of one pixel colliding within a dispatch is safe too.
+        out0 = (pixel_idx - Int32(1)) % n_pixels_real
+        rgb_base = out0 * Int32(3)
         Atomix.@atomic pixel_rgb[rgb_base + Int32(1)] += weight * rgb[1]
         Atomix.@atomic pixel_rgb[rgb_base + Int32(2)] += weight * rgb[2]
         Atomix.@atomic pixel_rgb[rgb_base + Int32(3)] += weight * rgb[3]
 
         # Accumulate weight (pbrt-v4: pixel.weightSum += weight)
-        Atomix.@atomic pixel_weight_sum[pixel_idx] += weight
+        Atomix.@atomic pixel_weight_sum[out0 + Int32(1)] += weight
     end
 end
 
@@ -491,6 +512,13 @@ function render!(
     height, width = size(img)
     backend = KA.get_backend(img)
 
+    # Sample batching: the wavefront state is sized as a virtual image
+    # `sample_batch` times taller, and one pass through the bounce loop then
+    # carries that many samples' rays. Only the camera-ray and accumulate
+    # kernels know the real height; everything between them works on the
+    # virtual image.
+    vheight = height * Int(vp.sample_batch)
+
     # Adapt scene for kernel dispatch (TLAS → StaticTLAS, MultiTypeSet → StaticMultiTypeSet).
     # Cheap: `Adapt.adapt(backend, scene.accel)` reads `scene.accel.static_tlas`
     # after a no-op `sync!`. Do NOT cache this return across calls — consumers
@@ -516,13 +544,13 @@ function render!(
     has_media = !isempty(media)
     if vp.state === nothing ||
        vp.state.width != width ||
-       vp.state.height != height ||
+       vp.state.height != vheight ||
        vp.state.num_lights != n_lights ||
        # Queues allocated as capacity-1 placeholders (no-media medium queues,
        # chit-owns-surface hit/area-light queues) must grow if a scene that
        # needs them shows up on a reused integrator.
-       (has_media && Int(vp.state.medium_sample_queue.capacity) < width * height) ||
-       (!chit_owns_surface && Int(vp.state.hit_surface_queue.capacity) < width * height)
+       (has_media && Int(vp.state.medium_sample_queue.capacity) < width * vheight) ||
+       (!chit_owns_surface && Int(vp.state.hit_surface_queue.capacity) < width * vheight)
         # The previous state's regions go back before the new ones are taken, so
         # a resize does not hold two states' worth at once. The comment here
         # used to read "a bare reassign races GC finalizers and doubles peak
@@ -535,7 +563,7 @@ function render!(
         # bits to collide with pixel morton code bits, making every sample identical.
         # Use at least 4096 so log2_spp=12, supporting up to 4096 progressive samples.
         sobol_spp = max(Int(vp.samples_per_pixel), 4096)
-        vp.state = VolPathState(backend, width, height, scene.lights;
+        vp.state = VolPathState(backend, width, vheight, scene.lights;
                                 max_depth=vp.max_depth,
                                 rr_depth=vp.russian_roulette_depth,
                                 scene_radius=world_radius(scene),
@@ -548,7 +576,7 @@ function render!(
     end
     state = vp.state
 
-    n_pixels = width * height
+    n_pixels = width * vheight
 
     # Build (or refresh) the per-material typed queues from the adapted
     # materials set.  On the HW per-material chit path the chit shaders fully
