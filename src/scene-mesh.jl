@@ -132,8 +132,27 @@ function Base.push!(scene::Scene, mesh::GeometryBasics.Mesh,
     face_meta = [TriangleMeta(UInt32(0), UInt32(i), UInt32(0)) for i in 1:n_faces]
     mesh_with_meta = GeometryBasics.mesh(mesh; face_meta=GeometryBasics.per_face(face_meta, mesh))
 
+    # One accel batch carries one SBT hit group, and the hit group is what tells
+    # a chit which typed material array to read. Left at Lava's default of 0 the
+    # instances read the *first* type's array at their own index: with a single
+    # material type in the scene that is their own array and the mistake is
+    # invisible, with two it is another type's — a wrong material, and past the
+    # end of it a page fault that takes the device down.
+    sbt_offset = UInt32(0)
+    if n > 0
+        tidx = @allowscalar scene.media_interfaces[mi_indices[1]].material.type_idx
+        @allowscalar for i in 2:n
+            scene.media_interfaces[mi_indices[i]].material.type_idx == tidx || error(
+                "every instance in a batch must share a material type, because the \
+                 batch carries one hit group: instance $i is in type slot \
+                 $(scene.media_interfaces[mi_indices[i]].material.type_idx) against \
+                 the batch's $tidx. Split the instances by material type.")
+        end
+        tidx == UInt32(0) || (sbt_offset = UInt32(tidx - 1))
+    end
+
     accel_handle = push!(scene.accel, mesh_with_meta, collect(transforms);
-                         instance_ids=mi_indices)
+                         instance_ids=mi_indices, sbt_offset=sbt_offset)
     # One SceneHandle per instance, all sharing the same accel handle.
     return [SceneHandle(scene, mi_indices[i], accel_handle) for i in eachindex(mi_indices)]
 end
